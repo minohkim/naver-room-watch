@@ -12,35 +12,26 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install requests
-      - name: Inspect page and JS bundles
+      - name: Probe graphql schedule
         run: |
           python - <<'EOF'
           import re, json, requests, check
-          url = ("https://m.booking.naver.com/booking/3/bizes/1627625/items/7618700"
-                 "?area=bmp&lang=ko&theme=place&startDate=2026-12-24&endDate=2026-12-25")
-          h = requests.get(url, headers=check.HEADERS, timeout=15).text
-          m = re.search(r'__APOLLO_STATE__\s*=\s*(\{.*?\});?\s*</script>', h, re.S)
-          if m:
-              st = m.group(1)
-              print("APOLLO_LEN", len(st))
-              print("APOLLO_KEYS", re.findall(r'"([A-Za-z]+(?::[^"]{0,60})?)":\{"__typename"', st)[:60])
-              for kw in ["stock","remain","soldOut","SoldOut","isSale","schedule","Schedule","price"]:
-                  for mm in list(re.finditer(kw, st))[:2]:
-                      print("CTX", kw, "::", st[max(0,mm.start()-120):mm.end()+120])
-          srcs = re.findall(r'<script[^>]*src="([^"]+)"', h)
-          print("SCRIPTS", srcs)
-          seen = set()
-          for s in srcs:
-              if s.startswith("/"): s = "https://m.booking.naver.com" + s
-              try:
-                  js = requests.get(s, headers=check.HEADERS, timeout=20).text
-              except Exception as e:
-                  print("JSERR", s, e); continue
-              for q in re.findall(r'(query\s+\w*[Ss]chedule\w*\s*\([^`"]{0,1500})', js):
-                  k = q[:80]
-                  if k in seen: continue
-                  seen.add(k)
-                  print("QUERY_IN", s.split("/")[-1], "::", q.replace("\\n"," ")[:1500])
-              for ep in set(re.findall(r'["\'](/graphql[^"\']*|https://[a-z.]*booking[a-z.]*/graphql[^"\']*)', js)):
-                  print("ENDPOINT", ep)
+          js = requests.get("https://booking.pstatic.net/user/mobile/static/js/Accommodation-BizItem.20fa7653.chunk.js", timeout=20).text
+          for mm in list(re.finditer(r'scheduleParams', js))[:6]:
+              print("CTX ::", js[max(0,mm.start()-300):mm.end()+500].replace("\n"," "))
+          print("=====")
+          for k in ["businessTypeId","bizItemId","startDateTime","fixedTime","includesHolidaySchedules"]:
+              print("FIELD", k, k in js)
+          H = dict(check.HEADERS)
+          H.update({"Content-Type":"application/json","Origin":"https://m.booking.naver.com",
+                    "Referer":"https://m.booking.naver.com/booking/3/bizes/1627625/items/7618700"})
+          Q = "query schedule($scheduleParams: ScheduleParams) { schedule(input: $scheduleParams) { bizItemSchedule { daily { date summary { dateKey bookingCount stock isBusinessDay isSaleDay hasBookableSlots minBookingCount maxBookingCount prices { price } } } } } }"
+          for item in ["7618700","7618711","7618727","7618739"]:
+            for btid in [3]:
+              params = {"businessTypeId": btid, "businessId": "1627625", "bizItemId": item,
+                        "startDateTime": "2026-12-20T00:00:00", "endDateTime": "2027-01-02T23:59:59",
+                        "fixedTime": True, "includesHolidaySchedules": True}
+              r = requests.post("https://m.booking.naver.com/graphql?opName=schedule", headers=H,
+                                json={"operationName":"schedule","variables":{"scheduleParams":params},"query":Q}, timeout=20)
+              print("RESP", item, r.status_code, r.text[:3500])
           EOF
