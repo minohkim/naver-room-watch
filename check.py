@@ -62,41 +62,101 @@ def send_telegram(message):
     resp.raise_for_status()
 
 
-def check_availability(biz_id, item_id, check_in, check_out):
-    url = (
-        f"https://m.booking.naver.com/booking/3/bizes/{biz_id}/items/{item_id}"
-        f"?area=bmp&lang=ko&theme=place&startDate={check_in}&endDate={check_out}"
-    )
-    resp = requests.get(url, headers=HEADERS, timeout=15)
+GRAPHQL_URL = "https://m.booking.naver.com/graphql?opName=schedule"
+SCHEDULE_QUERY = """
+query schedule($scheduleParams: ScheduleParams) {
+  schedule(input: $scheduleParams) {
+    bizItemSchedule {
+      daily {
+        date
+        summary {
+          dateKey
+          bookingCount
+          stock
+          isBusinessDay
+          isSaleDay
+        }
+      }
+    }
+  }
+}
+"""
+# 숙박(booking/3) 업체 유형
+BUSINESS_TYPE_ID = 3
+
+_schedule_cache = {}
+
+
+def fetch_daily_schedule(biz_id, item_id, start_date, end_date):
+    """객실(item)의 날짜별 재고 정보를 네이버 예약 GraphQL에서 가져온다.
+    반환: {"2026-12-24": {"stock":1, "bookingCount":0, ...}, ...}
+    한 번 실행(run) 안에서는 객실당 1회만 호출하도록 캐시한다."""
+    cache_key = (item_id, start_date, end_date)
+    if cache_key in _schedule_cache:
+        return _schedule_cache[cache_key]
+
+    headers = dict(HEADERS)
+    headers.update({
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Origin": "https://m.booking.naver.com",
+        "Referer": f"https://m.booking.naver.com/booking/3/bizes/{biz_id}/items/{item_id}",
+    })
+    params = {
+        "businessId": str(biz_id),
+        "bizItemId": str(item_id),
+        "businessTypeId": BUSINESS_TYPE_ID,
+        "startDateTime": f"{start_date}T00:00:00+09:00",
+        "endDateTime": f"{end_date}T23:59:59+09:00",
+    }
+    payload = {
+        "operationName": "schedule",
+        "variables": {"scheduleParams": params},
+        "query": SCHEDULE_QUERY,
+    }
+    resp = requests.post(GRAPHQL_URL, headers=headers, json=payload, timeout=15)
     resp.raise_for_status()
-    html = resp.text
+    data = resp.json()
+    if data.get("errors"):
+        raise RuntimeError(f"GraphQL 오류: {str(data['errors'])[:200]}")
+    try:
+        daily = data["data"]["schedule"]["bizItemSchedule"]["daily"]["date"]
+    except (KeyError, TypeError):
+        raise RuntimeError("네이버 예약 응답 구조가 예상과 다름(구조 변경 의심)")
+    if not isinstance(daily, dict) or not daily:
+        raise RuntimeError("날짜별 일정 데이터가 비어 있음")
+    _schedule_cache[cache_key] = daily
+    return daily
 
-    if len(html) < 2000 or "서비스 접속이 원활하지 않습니다" in html:
-        raise RuntimeError("네이버 예약 페이지 응답 비정상(차단 의심)")
 
-    sold_out_patterns = [
-        r'"isSoldOut"\s*:\s*true',
-        r'"isAvailable"\s*:\s*false',
-        r'"remainCount"\s*:\s*0\b',
-        r"예약마감",
-        r"예약이 마감",
-        r"선택하신 날짜는 예약이 불가",
-    ]
-    for pat in sold_out_patterns:
-        if re.search(pat, html):
+def night_dates(check_in, check_out):
+    d = datetime.strptime(check_in, "%Y-%m-%d")
+    end = datetime.strptime(check_out, "%Y-%m-%d")
+    while d < end:
+        yield d.strftime("%Y-%m-%d")
+        d += timedelta(days=1)
+
+
+def remain_count(day):
+    stock = day.get("stock") or 0
+    booked = (day.get("bookingCount") or 0) + (day.get("occupiedBookingCount") or 0)
+    return stock - booked
+
+
+def check_availability(biz_id, item_id, check_in, check_out, range_start=None, range_end=None):
+    """check_in ~ check_out(체크아웃일 제외) 모든 숙박일이
+    영업일·판매일이고 잔여 객실이 1개 이상이면 True."""
+    daily = fetch_daily_schedule(biz_id, item_id, range_start or check_in, range_end or check_out)
+    for d in night_dates(check_in, check_out):
+        day = daily.get(d)
+        if day is None:
+            raise RuntimeError(f"{d} 일정 데이터 없음")
+        remain = remain_count(day)
+        print(f"    - {item_id} {d}: 영업={day.get('isBusinessDay')} 판매={day.get('isSaleDay')} "
+              f"재고={day.get('stock')} 예약={day.get('bookingCount')} 점유={day.get('occupiedBookingCount')} → 잔여={remain}")
+        if not day.get("isBusinessDay") or not day.get("isSaleDay") or remain <= 0:
             return False
-
-    available_patterns = [
-        r'"isSoldOut"\s*:\s*false',
-        r'"isAvailable"\s*:\s*true',
-        r'"remainCount"\s*:\s*[1-9]\d*',
-        r"예약하기",
-    ]
-    for pat in available_patterns:
-        if re.search(pat, html):
-            return True
-
-    raise RuntimeError("페이지 내 예약 가능/마감 상태 키워드를 찾을 수 없음")
+    return True
 
 
 def main():
@@ -114,6 +174,10 @@ def main():
     rooms = config["rooms"]
     stays = config["stays"]
 
+    range_start = min(s["in"] for s in stays)
+    range_end = max(s["out"] for s in stays)
+    today = now_kst.strftime("%Y-%m-%d")
+
     new_status = dict(prev_status)
     newly_opened = []
     errors = []
@@ -123,9 +187,11 @@ def main():
             c_in = stay["in"]
             c_out = stay["out"]
             key = f"{room_name}_{c_in}"
+            if c_in < today:
+                continue  # 이미 지난 체크인 날짜는 조회하지 않음
 
             try:
-                is_avail = check_availability(biz_id, item_id, c_in, c_out)
+                is_avail = check_availability(biz_id, item_id, c_in, c_out, range_start, range_end)
                 was_avail = prev_status.get(key, False)
                 new_status[key] = is_avail
 
@@ -139,10 +205,10 @@ def main():
                 print(f"[ERROR] {key}: {e}")
                 errors.append(f"{key}: {e}")
 
-            time.sleep(1.5)
+        time.sleep(1.0)  # 객실 단위로만 요청하므로 객실 사이에만 쉼
 
-    total_checks = len(rooms) * len(stays)
-    if len(errors) == total_checks:
+    total_checks = len(rooms) * len([s for s in stays if s["in"] >= today])
+    if total_checks and len(errors) == total_checks:
         fail_streak += 1
         state["fail_streak"] = fail_streak
         save_json(STATE_FILE, state)
