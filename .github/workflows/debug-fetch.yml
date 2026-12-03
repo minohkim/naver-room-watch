@@ -1,0 +1,32 @@
+name: Debug fetch (temporary)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Fetch raw HTML for one room/date
+        run: |
+          python - <<'EOF'
+          import requests, check
+          url = ("https://m.booking.naver.com/booking/3/bizes/1627625/items/7618700"
+                 "?area=bmp&lang=ko&theme=place&startDate=2026-12-24&endDate=2026-12-25")
+          r = requests.get(url, headers=check.HEADERS, timeout=15)
+          print("status", r.status_code, "len", len(r.text))
+          open("page.html", "w", encoding="utf-8").write(r.text)
+          for kw in ["isSoldOut","isAvailable","remainCount","예약마감","예약이 마감","예약하기","__APOLLO_STATE__","__NEXT_DATA__","graphql"]:
+              print(kw, r.text.count(kw))
+          EOF
+      - name: Run check.py once (no Telegram secrets)
+        run: python check.py || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: page-html
+          path: page.html
